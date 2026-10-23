@@ -131,6 +131,8 @@ void UpdateAppBarPosition(HWND hwnd) {
     APPBARDATA abd = { sizeof(APPBARDATA) };
     abd.hWnd = hwnd;
     abd.uEdge = ABE_TOP;
+    // Reserve only the painted strip; the remaining window height is the
+    // transparent rounded-corner area below it.
     abd.rc.left = 0; abd.rc.top = 0; abd.rc.right = screenW; abd.rc.bottom = BAR_HEIGHT;
     SHAppBarMessage(ABM_QUERYPOS, &abd);
     abd.rc.bottom = abd.rc.top + BAR_HEIGHT;
