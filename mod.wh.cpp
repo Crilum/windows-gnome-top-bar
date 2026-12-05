@@ -67,6 +67,8 @@
 #include <math.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <directmanipulation.h>
@@ -536,30 +538,47 @@ static void UpdateScrollTargetsSnapshot() {
     if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
 }
 
-static void ComputeMonitorBarMetrics(HMONITOR /*hMon*/, const RECT& rcMon, float& outScale,
+static float QueryMonitorDpiScale(HMONITOR hMon) {
+    typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+    static PFN_GetDpiForMonitor s_pGetDpiForMonitor = NULL;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+        HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+        if (hShcore) {
+            s_pGetDpiForMonitor = (PFN_GetDpiForMonitor)GetProcAddress(hShcore, "GetDpiForMonitor");
+        }
+        s_resolved = true;
+    }
+    if (hMon && s_pGetDpiForMonitor) {
+        UINT dpiX = 96, dpiY = 96;
+        if (SUCCEEDED(s_pGetDpiForMonitor(hMon, 0 /*MDT_EFFECTIVE_DPI*/, &dpiX, &dpiY)) && dpiX >= 72) {
+            return (float)dpiX / 96.0f;
+        }
+    }
+    HDC hdc = GetDC(NULL);
+    int sysDpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(NULL, hdc);
+    return (sysDpi >= 72) ? ((float)sysDpi / 96.0f) : 1.0f;
+}
+
+static void ComputeMonitorBarMetrics(HMONITOR hMon, const RECT& rcMon, float& outScale,
                                      int& outPhysBarH, int& outPhysCornerR, int& outPhysTotalH) {
     int monW = std::max<int>(320, rcMon.right - rcMon.left);
     int monH = std::max<int>(240, rcMon.bottom - rcMon.top);
     int shortDim = std::min(monW, monH);
 
-    float baseScale = 1.0f;
-    if (shortDim > 1200) {
-        // High-resolution displays (1440p 2K, 1600p, 2160p 4K):
-        // Rather than scaling linearly with raw physical resolution (which made 1440p 37px
-        // and 4K 56px - far too bulky and space-consuming on desktop displays), use a sleek,
-        // damped scaling curve so the bar remains compact, modern, and unobtrusive:
-        // - 1440p (2K): ~30px (scale ~1.07x)
-        // - 1600p:      ~31px (scale ~1.11x)
-        // - 2160p (4K): ~35px (scale ~1.25x)
-        float extraDim = (float)(shortDim - 1080);
-        float addedPx = extraDim * (7.0f / 1080.0f);
-        baseScale = (28.0f + addedPx) / 28.0f;
-    } else if (shortDim <= 800) {
-        // 720p / 768p monitors: compact 24px bar so vertical space is preserved
-        baseScale = 24.0f / 28.0f;
-    } else {
-        // Standard 1080p / 1200p monitors: keep exact 1.0x (28px) baseline regardless of Windows DPI
-        baseScale = 1.0f;
+    float dpiScale = QueryMonitorDpiScale(hMon);
+    float baseScale = dpiScale;
+    if (dpiScale <= 1.01f) {
+        if (shortDim > 1200) {
+            // Unscaled (100% DPI) high-resolution desktop displays (1440p, 4K)
+            float extraDim = (float)(shortDim - 1080);
+            float addedPx = extraDim * (7.0f / 1080.0f);
+            baseScale = (28.0f + addedPx) / 28.0f;
+        } else if (shortDim <= 800) {
+            // 720p / 768p monitors at 100% DPI: compact 24px bar
+            baseScale = 24.0f / 28.0f;
+        }
     }
 
     float userMul = (float)std::max(75, std::min(150, g_uiScalePercent)) / 100.0f;
@@ -1987,21 +2006,339 @@ void DrawSpotifySvgLogo(Graphics& g, REAL x, REAL y, REAL size) {
     }
 }
 
+// ---------------------------------------------------------
+// Hardware/SIMD Direct2D + DirectWrite Typography Engine
+// ---------------------------------------------------------
+struct CachedDWriteFormat {
+    int physPx100;
+    bool bold;
+    bool displayOptical;
+    bool isIcon;
+    DWRITE_TEXT_ALIGNMENT align;
+    bool ellipsis;
+    IDWriteTextFormat* format;
+};
+
+struct DWriteQueuedText {
+    std::wstring text;
+    D2D1_RECT_F physRect;
+    D2D1_RECT_F physClip;
+    bool hasClip;
+    int physPx100;
+    bool bold;
+    bool displayOptical;
+    DWRITE_TEXT_ALIGNMENT align;
+    bool ellipsis;
+    D2D1_COLOR_F color;
+};
+
+static ID2D1Factory* g_d2dFactory = NULL;
+static IDWriteFactory* g_dwFactory = NULL;
+static ID2D1DCRenderTarget* g_d2dDCRT = NULL;
+static ID2D1SolidColorBrush* g_d2dBrush = NULL;
+static bool g_dwriteInitAttempted = false;
+static std::wstring g_dwTextFamily = L"Segoe UI";
+static std::wstring g_dwDisplayFamily = L"Segoe UI";
+static std::wstring g_dwIconFamily = L"Segoe MDL2 Assets";
+static std::vector<CachedDWriteFormat> g_dwFormatCache;
+static std::vector<DWriteQueuedText> g_dwriteQueue;
+static std::vector<D2D1_RECT_F> g_dwriteClipStack;
+
+static bool EnsureDWriteRenderTarget() {
+    if (g_d2dDCRT && g_d2dBrush) return true;
+    if (!g_d2dFactory) return false;
+    if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = NULL; }
+    if (g_d2dDCRT) { g_d2dDCRT->Release(); g_d2dDCRT = NULL; }
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f,
+        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_FEATURE_LEVEL_DEFAULT
+    );
+    if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_d2dDCRT)) || !g_d2dDCRT) {
+        return false;
+    }
+    g_d2dDCRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if (FAILED(g_d2dDCRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_d2dBrush)) || !g_d2dBrush) {
+        g_d2dDCRT->Release();
+        g_d2dDCRT = NULL;
+        return false;
+    }
+    return true;
+}
+
+static bool EnsureDWriteEngine() {
+    if (g_d2dFactory && g_dwFactory) {
+        return EnsureDWriteRenderTarget();
+    }
+    if (g_dwriteInitAttempted) return false;
+    g_dwriteInitAttempted = true;
+
+    typedef HRESULT (WINAPI *PFN_D2D1CreateFactory)(
+        D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+    typedef HRESULT (WINAPI *PFN_DWriteCreateFactory)(
+        DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+
+    HMODULE hD2D = LoadLibraryW(L"d2d1.dll");
+    HMODULE hDW  = LoadLibraryW(L"dwrite.dll");
+    if (!hD2D || !hDW) return false;
+
+    auto pD2D1CreateFactory = (PFN_D2D1CreateFactory)GetProcAddress(hD2D, "D2D1CreateFactory");
+    auto pDWriteCreateFactory = (PFN_DWriteCreateFactory)GetProcAddress(hDW, "DWriteCreateFactory");
+    if (!pD2D1CreateFactory || !pDWriteCreateFactory) return false;
+
+    if (FAILED(pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                  __uuidof(ID2D1Factory), NULL, (void**)&g_d2dFactory)) || !g_d2dFactory) {
+        return false;
+    }
+    if (FAILED(pDWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                                    __uuidof(IDWriteFactory), (IUnknown**)&g_dwFactory)) || !g_dwFactory) {
+        g_d2dFactory->Release();
+        g_d2dFactory = NULL;
+        return false;
+    }
+
+    IDWriteFontCollection* coll = NULL;
+    if (SUCCEEDED(g_dwFactory->GetSystemFontCollection(&coll, FALSE)) && coll) {
+        auto HasFam = [&](const wchar_t* name) -> bool {
+            UINT32 idx = 0;
+            BOOL ex = FALSE;
+            return SUCCEEDED(coll->FindFamilyName(name, &idx, &ex)) && ex;
+        };
+        if (HasFam(L"Segoe UI Variable Text")) {
+            g_dwTextFamily = L"Segoe UI Variable Text";
+        } else {
+            g_dwTextFamily = L"Segoe UI";
+        }
+        if (HasFam(L"Segoe UI Variable Display")) {
+            g_dwDisplayFamily = L"Segoe UI Variable Display";
+        } else {
+            g_dwDisplayFamily = g_dwTextFamily;
+        }
+        if (HasFam(L"Segoe Fluent Icons")) {
+            g_dwIconFamily = L"Segoe Fluent Icons";
+        } else {
+            g_dwIconFamily = L"Segoe MDL2 Assets";
+        }
+        coll->Release();
+    }
+
+    return EnsureDWriteRenderTarget();
+}
+
+static void ShutdownDWriteEngine() {
+    g_dwriteQueue.clear();
+    g_dwriteClipStack.clear();
+    for (auto& cf : g_dwFormatCache) {
+        if (cf.format) cf.format->Release();
+    }
+    g_dwFormatCache.clear();
+    if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = NULL; }
+    if (g_d2dDCRT) { g_d2dDCRT->Release(); g_d2dDCRT = NULL; }
+    if (g_dwFactory) { g_dwFactory->Release(); g_dwFactory = NULL; }
+    if (g_d2dFactory) { g_d2dFactory->Release(); g_d2dFactory = NULL; }
+    g_dwriteInitAttempted = false;
+}
+
+static IDWriteTextFormat* GetDWriteTextFormat(int physPx100, bool bold, bool displayOptical,
+                                              bool isIcon, DWRITE_TEXT_ALIGNMENT align, bool ellipsis) {
+    if (!EnsureDWriteEngine()) return NULL;
+    for (const auto& cf : g_dwFormatCache) {
+        if (cf.physPx100 == physPx100 && cf.bold == bold && cf.displayOptical == displayOptical &&
+            cf.isIcon == isIcon && cf.align == align && cf.ellipsis == ellipsis) {
+            return cf.format;
+        }
+    }
+    if (g_dwFormatCache.size() > 160) {
+        for (auto& cf : g_dwFormatCache) {
+            if (cf.format) cf.format->Release();
+        }
+        g_dwFormatCache.clear();
+    }
+
+    const wchar_t* fam = isIcon ? g_dwIconFamily.c_str()
+                       : (displayOptical ? g_dwDisplayFamily.c_str() : g_dwTextFamily.c_str());
+    DWRITE_FONT_WEIGHT weight = (!isIcon && bold) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+    float fontSize = std::max(6.0f, (float)physPx100 / 100.0f);
+
+    IDWriteTextFormat* tf = NULL;
+    if (FAILED(g_dwFactory->CreateTextFormat(fam, NULL, weight, DWRITE_FONT_STYLE_NORMAL,
+                                             DWRITE_FONT_STRETCH_NORMAL, fontSize, L"", &tf)) || !tf) {
+        return NULL;
+    }
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    tf->SetParagraphAlignment(isIcon ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    tf->SetTextAlignment(align);
+
+    if (ellipsis && !isIcon) {
+        IDWriteInlineObject* ellipsisSign = NULL;
+        if (SUCCEEDED(g_dwFactory->CreateEllipsisTrimmingSign(tf, &ellipsisSign)) && ellipsisSign) {
+            DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            tf->SetTrimming(&trim, ellipsisSign);
+            ellipsisSign->Release();
+        }
+    }
+
+    g_dwFormatCache.push_back({ physPx100, bold, displayOptical, isIcon, align, ellipsis, tf });
+    return tf;
+}
+
+static REAL MeasureDWriteTextWidth(const wchar_t* s, float logicalPx, bool bold, float scale) {
+    if (!s || !*s) return 0.0f;
+    float sc = std::max(0.60f, scale);
+    int physPx100 = (int)lroundf(logicalPx * sc * 100.0f);
+    IDWriteTextFormat* tf = GetDWriteTextFormat(physPx100, bold, logicalPx >= 18.0f,
+                                                false, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    if (!tf || !g_dwFactory) return 0.0f;
+
+    IDWriteTextLayout* layout = NULL;
+    HRESULT hr = g_dwFactory->CreateTextLayout(s, (UINT32)wcslen(s), tf, 16384.0f, 256.0f, &layout);
+    if (FAILED(hr) || !layout) return 0.0f;
+
+    DWRITE_TEXT_METRICS m = {};
+    hr = layout->GetMetrics(&m);
+    layout->Release();
+    if (FAILED(hr)) return 0.0f;
+    return (REAL)(m.widthIncludingTrailingWhitespace / sc);
+}
+
+static void PushDWriteClip(RectF logicalBox, float scale) {
+    float sc = std::max(0.60f, scale);
+    D2D1_RECT_F rc = D2D1::RectF(
+        floorf(logicalBox.X * sc),
+        floorf(logicalBox.Y * sc),
+        ceilf((logicalBox.X + logicalBox.Width) * sc),
+        ceilf((logicalBox.Y + logicalBox.Height) * sc)
+    );
+    if (!g_dwriteClipStack.empty()) {
+        const D2D1_RECT_F& prev = g_dwriteClipStack.back();
+        rc.left   = std::max(rc.left, prev.left);
+        rc.top    = std::max(rc.top, prev.top);
+        rc.right  = std::min(rc.right, prev.right);
+        rc.bottom = std::min(rc.bottom, prev.bottom);
+    }
+    g_dwriteClipStack.push_back(rc);
+}
+
+static void PopDWriteClip() {
+    if (!g_dwriteClipStack.empty()) {
+        g_dwriteClipStack.pop_back();
+    }
+}
+
+static bool QueueDWriteText(const wchar_t* s, RectF r, REAL logicalPx, bool bold, Color c,
+                            StringAlignment al, float scale, bool ellipsis = true) {
+    if (!s || !*s) return true;
+    if (!EnsureDWriteEngine()) return false;
+
+    float sc = std::max(0.60f, scale);
+    D2D1_RECT_F physRect = D2D1::RectF(
+        floorf(r.X * sc + 0.5f),
+        floorf(r.Y * sc + 0.5f),
+        floorf((r.X + r.Width) * sc + 0.5f),
+        floorf((r.Y + r.Height) * sc + 0.5f)
+    );
+    if (physRect.right <= physRect.left || physRect.bottom <= physRect.top) return true;
+
+    DWRITE_TEXT_ALIGNMENT dwAlign = DWRITE_TEXT_ALIGNMENT_LEADING;
+    if (al == StringAlignmentCenter) dwAlign = DWRITE_TEXT_ALIGNMENT_CENTER;
+    else if (al == StringAlignmentFar) dwAlign = DWRITE_TEXT_ALIGNMENT_TRAILING;
+
+    DWriteQueuedText cmd;
+    cmd.text = s;
+    cmd.physRect = physRect;
+    cmd.hasClip = !g_dwriteClipStack.empty();
+    cmd.physClip = cmd.hasClip ? g_dwriteClipStack.back() : D2D1::RectF(0, 0, 0, 0);
+    if (cmd.hasClip && (cmd.physClip.right <= cmd.physClip.left || cmd.physClip.bottom <= cmd.physClip.top)) {
+        return true;
+    }
+    cmd.physPx100 = (int)lroundf(logicalPx * sc * 100.0f);
+    cmd.bold = bold;
+    cmd.displayOptical = (logicalPx >= 18.0f);
+    cmd.align = dwAlign;
+    cmd.ellipsis = ellipsis;
+    cmd.color = D2D1::ColorF(c.GetR() / 255.0f, c.GetG() / 255.0f, c.GetB() / 255.0f, c.GetA() / 255.0f);
+    g_dwriteQueue.push_back(std::move(cmd));
+    return true;
+}
+
+static void FlushDWriteTextQueue(HDC hdc, int physW, int physH) {
+    if (g_dwriteQueue.empty()) {
+        g_dwriteClipStack.clear();
+        return;
+    }
+    if (!hdc || physW <= 0 || physH <= 0 || !EnsureDWriteEngine()) {
+        g_dwriteQueue.clear();
+        g_dwriteClipStack.clear();
+        return;
+    }
+
+    GdiFlush();
+    RECT rcBind = { 0, 0, physW, physH };
+    if (FAILED(g_d2dDCRT->BindDC(hdc, &rcBind))) {
+        g_dwriteQueue.clear();
+        g_dwriteClipStack.clear();
+        return;
+    }
+
+    g_d2dDCRT->BeginDraw();
+    g_d2dDCRT->SetTransform(D2D1::Matrix3x2F::Identity());
+    g_d2dDCRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    const D2D1_DRAW_TEXT_OPTIONS textOpts =
+        (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | 0x00000004 /*ENABLE_COLOR_FONT*/);
+
+    for (const auto& cmd : g_dwriteQueue) {
+        IDWriteTextFormat* tf = GetDWriteTextFormat(
+            cmd.physPx100, cmd.bold, cmd.displayOptical, false, cmd.align, cmd.ellipsis);
+        if (!tf) continue;
+        if (cmd.hasClip) {
+            g_d2dDCRT->PushAxisAlignedClip(cmd.physClip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        g_d2dBrush->SetColor(cmd.color);
+        g_d2dDCRT->DrawText(cmd.text.c_str(), (UINT32)cmd.text.size(), tf,
+                            cmd.physRect, g_d2dBrush, textOpts, DWRITE_MEASURING_MODE_NATURAL);
+        if (cmd.hasClip) {
+            g_d2dDCRT->PopAxisAlignedClip();
+        }
+    }
+
+    HRESULT hr = g_d2dDCRT->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = NULL; }
+        if (g_d2dDCRT) { g_d2dDCRT->Release(); g_d2dDCRT = NULL; }
+    }
+    g_dwriteQueue.clear();
+    g_dwriteClipStack.clear();
+}
+
+static void DrawCrispBitmap1To1(Graphics* g, Bitmap* bmp, REAL logCenterX, REAL logCenterY, float scale) {
+    if (!g || !bmp) return;
+    float sc = std::max(0.60f, scale);
+    int w = (int)bmp->GetWidth();
+    int h = (int)bmp->GetHeight();
+    int physX = (int)floorf(logCenterX * sc - w * 0.5f + 0.5f);
+    int physY = (int)floorf(logCenterY * sc - h * 0.5f + 0.5f);
+    GraphicsState st = g->Save();
+    g->ResetTransform();
+    g->SetPixelOffsetMode(PixelOffsetModeNone);
+    g->SetInterpolationMode(InterpolationModeNearestNeighbor);
+    g->DrawImage(bmp, physX, physY, w, h);
+    g->Restore(st);
+}
+
 static Font* GetBarFont() {
     static Font* s_barFont = NULL;
     if (!s_barFont) {
-        FontFamily* pTextFamily = new FontFamily(L"Segoe UI Variable Text Semibold");
-        int textStyle = FontStyleBold;
+        FontFamily* pTextFamily = new FontFamily(L"Segoe UI Semibold");
+        int textStyle = FontStyleRegular;
         if (!pTextFamily->IsAvailable()) {
             delete pTextFamily;
-            pTextFamily = new FontFamily(L"Segoe UI Semibold");
-            if (!pTextFamily->IsAvailable()) {
-                delete pTextFamily;
-                pTextFamily = new FontFamily(L"Segoe UI");
-            }
+            pTextFamily = new FontFamily(L"Segoe UI");
+            textStyle = FontStyleBold;
         }
-        // Use DPI-independent logical pixels (13.0px matching GNOME / Quick Settings headers)
-        // so Graphics::ScaleTransform renders crisp vector outlines across 720p, 1080p, 2K, and 4K.
         s_barFont = new Font(pTextFamily, 13.0f, textStyle, UnitPixel);
     }
     return s_barFont;
@@ -2052,6 +2389,8 @@ void DrawBar(MonitorBar* bar) {
     }
 
     memset(bar->barPixels, 0, (size_t)width * height * 4);
+    g_dwriteQueue.clear();
+    g_dwriteClipStack.clear();
 
     {
         Bitmap bitmap(width, height, width * 4, PixelFormat32bppPARGB, (BYTE*)bar->barPixels);
@@ -2168,10 +2507,14 @@ void DrawBar(MonitorBar* bar) {
         hasUnreadNotifs = !g_notifications.empty() && !g_dndEnabled;
         if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
 
-        RectF clockBounds;
-        g.MeasureString(fullClock, -1, pBarFont, PointF(0, 0), &clockBounds);
+        REAL clockTextW = MeasureDWriteTextWidth(fullClock, 13.0f, true, scale);
+        if (clockTextW <= 0.1f) {
+            RectF clockBounds;
+            g.MeasureString(fullClock, -1, pBarFont, PointF(0, 0), &clockBounds);
+            clockTextW = clockBounds.Width;
+        }
         REAL extraNotifW = hasUnreadNotifs ? 11.0f : 0.0f;
-        REAL clockPillW = clockBounds.Width + 22.0f + extraNotifW;
+        REAL clockPillW = clockTextW + 22.0f + extraNotifW;
         REAL clockPillX = (logicalW / 2.0f) - (clockPillW / 2.0f);
         bar->clockLeft = (int)clockPillX;
         bar->clockRight = (int)ceilf(clockPillX + clockPillW);
@@ -2184,16 +2527,19 @@ void DrawBar(MonitorBar* bar) {
             g.FillPath(&clockPillBrush, &clockPath);
         }
 
-        StringFormat centerFormat;
-        centerFormat.SetAlignment(StringAlignmentCenter);
-        centerFormat.SetLineAlignment(StringAlignmentCenter);
         RectF clockRect(-extraNotifW * 0.5f, 0.0f, logicalW, (REAL)BAR_HEIGHT);
-        g.DrawString(fullClock, -1, pBarFont, clockRect, &centerFormat, &whiteBrush);
+        if (!QueueDWriteText(fullClock, clockRect, 13.0f, true, Color(255, 255, 255, 255),
+                             StringAlignmentCenter, scale, false)) {
+            StringFormat centerFormat;
+            centerFormat.SetAlignment(StringAlignmentCenter);
+            centerFormat.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(fullClock, -1, pBarFont, clockRect, &centerFormat, &whiteBrush);
+        }
 
         if (hasUnreadNotifs) {
             SolidBrush notifDotBrush(Color(255, GetRValue(g_accentColor),
                                            GetGValue(g_accentColor), GetBValue(g_accentColor)));
-            REAL dotCx = (logicalW / 2.0f) + (clockBounds.Width * 0.5f) - (extraNotifW * 0.5f) + 6.5f;
+            REAL dotCx = (logicalW / 2.0f) + (clockTextW * 0.5f) - (extraNotifW * 0.5f) + 6.5f;
             g.FillEllipse(&notifDotBrush, dotCx - 3.0f, 14.0f - 3.0f, 6.0f, 6.0f);
         }
 
@@ -2216,15 +2562,20 @@ void DrawBar(MonitorBar* bar) {
                 dispText += g_spotifyArtist;
             }
 
-            RectF textBounds;
-            g.MeasureString(dispText.c_str(), -1, pBarFont, PointF(0, 0), &textBounds);
+            REAL rawTextW = MeasureDWriteTextWidth(dispText.c_str(), 13.0f, true, scale);
+            if (rawTextW <= 0.1f) {
+                RectF textBounds;
+                g.MeasureString(dispText.c_str(), -1, pBarFont, PointF(0, 0), &textBounds);
+                rawTextW = textBounds.Width;
+            }
 
             REAL controlsW = 68.0f;
             REAL maxRight = clockPillX - 16.0f;
             REAL availableSpace = (maxRight - spX) - (29.0f + 8.0f + controlsW + 6.0f);
             if (availableSpace >= 36.0f) {
                 REAL maxTextW = std::min<REAL>(500.0f, availableSpace);
-                REAL textW = std::min<REAL>(textBounds.Width, maxTextW);
+                bool needEllipsis = (rawTextW > maxTextW + 0.5f);
+                REAL textW = std::min<REAL>(rawTextW, maxTextW);
                 REAL spW = 29.0f + ceilf(textW) + 8.0f + controlsW + 6.0f;
 
                 bar->spPillRect = RectF(spX, spY, spW, spH);
@@ -2237,13 +2588,16 @@ void DrawBar(MonitorBar* bar) {
 
                 // Track title with exact clock baseline alignment
                 REAL textX = logoX + logoD + 7.0f;
-                RectF textRect(textX, 0.0f, textW + 12.0f, (REAL)BAR_HEIGHT);
-                StringFormat textFmt;
-                textFmt.SetAlignment(StringAlignmentNear);
-                textFmt.SetLineAlignment(StringAlignmentCenter);
-                textFmt.SetTrimming(StringTrimmingEllipsisCharacter);
-                textFmt.SetFormatFlags(StringFormatFlagsNoWrap);
-                g.DrawString(dispText.c_str(), -1, pBarFont, textRect, &textFmt, &whiteBrush);
+                RectF textRect(textX, 0.0f, needEllipsis ? ceilf(textW) : (ceilf(textW) + 4.0f), (REAL)BAR_HEIGHT);
+                if (!QueueDWriteText(dispText.c_str(), textRect, 13.0f, true, Color(255, 255, 255, 255),
+                                     StringAlignmentNear, scale, needEllipsis)) {
+                    StringFormat textFmt;
+                    textFmt.SetAlignment(StringAlignmentNear);
+                    textFmt.SetLineAlignment(StringAlignmentCenter);
+                    textFmt.SetTrimming(StringTrimmingEllipsisCharacter);
+                    textFmt.SetFormatFlags(StringFormatFlagsNoWrap);
+                    g.DrawString(dispText.c_str(), -1, pBarFont, textRect, &textFmt, &whiteBrush);
+                }
 
                 // Transport buttons: 20x20 circular targets, solid-filled vector icons
                 REAL btnD = 20.0f;
@@ -2367,6 +2721,8 @@ void DrawBar(MonitorBar* bar) {
             }
         }
     }
+
+    FlushDWriteTextQueue(bar->barDC, width, height);
 
     POINT destination = { bar->rcMon.left, bar->rcMon.top };
     POINT source = { 0, 0 };
@@ -2794,33 +3150,30 @@ static void RefreshBluetoothDevicesNative() {
     }
 }
 
+#ifndef IOCTL_BTH_DISCONNECT_DEVICE
+#define IOCTL_BTH_DISCONNECT_DEVICE 0x41000C
+#endif
+
 static bool DisconnectBluetoothDeviceNative(const BtDev& targetDev) {
     HMODULE hDll = GetBthProps();
     if (!hDll) return false;
     static PFN_BluetoothDisconnectDevice pDisc = (PFN_BluetoothDisconnectDevice)GetProcAddress(hDll, "BluetoothDisconnectDevice");
-    static PFN_BluetoothSetServiceState pSet = (PFN_BluetoothSetServiceState)GetProcAddress(hDll, "BluetoothSetServiceState");
     static PFN_BluetoothFindFirstDevice pFirst = (PFN_BluetoothFindFirstDevice)GetProcAddress(hDll, "BluetoothFindFirstDevice");
     static PFN_BluetoothFindNextDevice pNext = (PFN_BluetoothFindNextDevice)GetProcAddress(hDll, "BluetoothFindNextDevice");
     static PFN_BluetoothFindDeviceClose pClose = (PFN_BluetoothFindDeviceClose)GetProcAddress(hDll, "BluetoothFindDeviceClose");
     static PFN_BluetoothFindRadioClose pCloseRadio = (PFN_BluetoothFindRadioClose)GetProcAddress(hDll, "BluetoothFindRadioClose");
-    if (!pDisc) return false;
 
     HBLUETOOTH_RADIO_FIND hFindRadio = NULL;
     HANDLE hRadio = GetDefaultBluetoothRadioHandle(&hFindRadio);
-    bool ok = false;
+    if (!hRadio) return false;
 
+    bool ok = false;
     BTH_ADDR targetAddr = targetDev.address;
     if (targetAddr == 0 && !targetDev.instanceId.empty()) {
         targetAddr = ParseMacFromDevId(targetDev.instanceId);
     }
 
-    if (targetAddr != 0) {
-        BLUETOOTH_ADDRESS addr;
-        addr.ullLong = targetAddr;
-        if (pDisc(hRadio, &addr) == ERROR_SUCCESS) ok = true;
-    }
-
-    if (hRadio && pFirst && pNext && pClose) {
+    if (targetAddr == 0 && pFirst && pNext && pClose) {
         BLUETOOTH_DEVICE_SEARCH_PARAMS sp = { sizeof(sp) };
         sp.fReturnAuthenticated = TRUE;
         sp.fReturnRemembered = TRUE;
@@ -2832,14 +3185,8 @@ static bool DisconnectBluetoothDeviceNative(const BtDev& targetDev) {
         HBLUETOOTH_DEVICE_FIND hFind = pFirst(&sp, &di);
         if (hFind) {
             do {
-                bool match = (targetAddr != 0 && di.Address.ullLong == targetAddr) ||
-                             (wcscmp(di.szName, targetDev.name.c_str()) == 0);
-                if (match) {
-                    if (pDisc(hRadio, &di.Address) == ERROR_SUCCESS) ok = true;
-                    if (pSet) {
-                        pSet(hRadio, &di, &kAudioSinkGuid, 0);
-                        pSet(hRadio, &di, &kHandsfreeGuid, 0);
-                    }
+                if (wcscmp(di.szName, targetDev.name.c_str()) == 0) {
+                    targetAddr = di.Address.ullLong;
                     break;
                 }
             } while (pNext(hFind, &di));
@@ -2847,10 +3194,21 @@ static bool DisconnectBluetoothDeviceNative(const BtDev& targetDev) {
         }
     }
 
-    if (hRadio) {
-        CloseHandle(hRadio);
-        if (hFindRadio && pCloseRadio) pCloseRadio(hFindRadio);
+    if (targetAddr != 0) {
+        BLUETOOTH_ADDRESS addr;
+        addr.ullLong = targetAddr;
+        if (pDisc && pDisc(hRadio, &addr) == ERROR_SUCCESS) {
+            ok = true;
+        }
+        DWORD bytesRet = 0;
+        BTH_ADDR rawAddr = targetAddr;
+        if (DeviceIoControl(hRadio, IOCTL_BTH_DISCONNECT_DEVICE, &rawAddr, sizeof(rawAddr), NULL, 0, &bytesRet, NULL)) {
+            ok = true;
+        }
     }
+
+    CloseHandle(hRadio);
+    if (hFindRadio && pCloseRadio) pCloseRadio(hFindRadio);
     return ok;
 }
 
@@ -2888,10 +3246,7 @@ static bool ConnectBluetoothDeviceNative(const BtDev& targetDev) {
             bool match = (targetAddr != 0 && di.Address.ullLong == targetAddr) ||
                          (wcscmp(di.szName, targetDev.name.c_str()) == 0);
             if (match) {
-                // Force connection: cycle 0 -> sleep -> 1
-                pSet(hRadio, &di, &kAudioSinkGuid, 0);
-                pSet(hRadio, &di, &kHandsfreeGuid, 0);
-                Sleep(150);
+                // Ensure audio sink and handsfree services are enabled without disabling them
                 DWORD err1 = pSet(hRadio, &di, &kAudioSinkGuid, 1);
                 DWORD err2 = pSet(hRadio, &di, &kHandsfreeGuid, 1);
                 ok = (err1 == ERROR_SUCCESS || err2 == ERROR_SUCCESS);
@@ -2922,31 +3277,34 @@ function Aw($o,$t){$m=$at.MakeGenericMethod($t);$n=$m.Invoke($null,@($o));[void]
 [void][Windows.Devices.Bluetooth.BluetoothDevice,Windows.Devices.Bluetooth,ContentType=WindowsRuntime]
 [void][Windows.Devices.Bluetooth.BluetoothLEDevice,Windows.Devices.Bluetooth,ContentType=WindowsRuntime]
 [void][Windows.Devices.Enumeration.DeviceInformation,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
-$sel=[Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromPairingState($true)
-$devs=Aw ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($sel)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
-$selLE=[Windows.Devices.Bluetooth.BluetoothLEDevice]::GetDeviceSelectorFromPairingState($true)
-$devsLE=Aw ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selLE)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
 )PS";
 
-static std::wstring BtConnectScript(const std::wstring& targetName) {
+static std::wstring BtConnectScript(const std::wstring& targetName, bool isLe) {
     std::wstring s = kBtConnectPrelude;
-    s += L"$m=$devs|?{$_.Name -like '*" + targetName + L"*' -or $_.Id -like '*" + targetName + L"*'}|Select-Object -First 1\n";
-    s += L"if ($m) {\n";
-    s += L"  try { [void](Aw ($m.Pairing.PairAsync()) ([Windows.Devices.Enumeration.DevicePairingResult])) } catch {}\n";
-    s += L"  $d=Aw ([Windows.Devices.Bluetooth.BluetoothDevice]::FromIdAsync($m.Id)) ([Windows.Devices.Bluetooth.BluetoothDevice])\n";
-    s += L"  if ($d) {\n";
-    s += L"    try { [void](Aw ($d.GetRfcommServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult])) } catch {}\n";
-    s += L"    $d.Dispose()\n";
-    s += L"  }\n";
-    s += L"}\n";
-    s += L"$mLE=$devsLE|?{$_.Name -like '*" + targetName + L"*' -or $_.Id -like '*" + targetName + L"*'}|Select-Object -First 1\n";
-    s += L"if ($mLE) {\n";
-    s += L"  $le=Aw ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromIdAsync($mLE.Id)) ([Windows.Devices.Bluetooth.BluetoothLEDevice])\n";
-    s += L"  if ($le) {\n";
-    s += L"    try { [void](Aw ($le.GetGattServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])) } catch {}\n";
-    s += L"    $le.Dispose()\n";
-    s += L"  }\n";
-    s += L"}\n";
+    if (isLe) {
+        s += L"$selLE=[Windows.Devices.Bluetooth.BluetoothLEDevice]::GetDeviceSelectorFromPairingState($true)\n";
+        s += L"$devsLE=Aw ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selLE)) ([Windows.Devices.Enumeration.DeviceInformationCollection])\n";
+        s += L"$mLE=$devsLE|?{$_.Name -like '*" + targetName + L"*' -or $_.Id -like '*" + targetName + L"*'}|Select-Object -First 1\n";
+        s += L"if ($mLE) {\n";
+        s += L"  $le=Aw ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromIdAsync($mLE.Id)) ([Windows.Devices.Bluetooth.BluetoothLEDevice])\n";
+        s += L"  if ($le) {\n";
+        s += L"    try { [void](Aw ($le.GetGattServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])) } catch {}\n";
+        s += L"    $le.Dispose()\n";
+        s += L"  }\n";
+        s += L"}\n";
+    } else {
+        s += L"$sel=[Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromPairingState($true)\n";
+        s += L"$devs=Aw ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($sel)) ([Windows.Devices.Enumeration.DeviceInformationCollection])\n";
+        s += L"$m=$devs|?{$_.Name -like '*" + targetName + L"*' -or $_.Id -like '*" + targetName + L"*'}|Select-Object -First 1\n";
+        s += L"if ($m) {\n";
+        s += L"  try { [void](Aw ($m.Pairing.PairAsync()) ([Windows.Devices.Enumeration.DevicePairingResult])) } catch {}\n";
+        s += L"  $d=Aw ([Windows.Devices.Bluetooth.BluetoothDevice]::FromIdAsync($m.Id)) ([Windows.Devices.Bluetooth.BluetoothDevice])\n";
+        s += L"  if ($d) {\n";
+        s += L"    try { [void](Aw ($d.GetRfcommServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult])) } catch {}\n";
+        s += L"    $d.Dispose()\n";
+        s += L"  }\n";
+        s += L"}\n";
+    }
     return s;
 }
 
@@ -2954,18 +3312,17 @@ static DWORD WINAPI BtConnectWorkerThread(LPVOID p) {
     BtDev devCopy = *(BtDev*)p;
     delete (BtDev*)p;
 
+    // 1. Immediately trigger native connection
     if (!InterlockedCompareExchange(&g_statusStop, 0, 0)) {
         ConnectBluetoothDeviceNative(devCopy);
     }
-    if (!InterlockedCompareExchange(&g_statusStop, 0, 0)) {
-        RunPowerShell(BtConnectScript(devCopy.name), 6000);
-    }
 
-    for (int k = 0; k < 12 && !InterlockedCompareExchange(&g_statusStop, 0, 0); ++k) {
-        Sleep(500);
+    // 2. Fast-poll for connection confirmation: check every 100ms for up to 800ms
+    bool connected = false;
+    for (int k = 0; k < 8 && !InterlockedCompareExchange(&g_statusStop, 0, 0); ++k) {
+        Sleep(100);
         if (InterlockedCompareExchange(&g_statusStop, 0, 0)) break;
         RefreshBluetoothDevicesNative();
-        bool connected = false;
         if (g_stateCsInit) EnterCriticalSection(&g_stateCs);
         for (auto& d : g_btDevs) {
             bool match = (devCopy.address != 0 && d.address == devCopy.address) ||
@@ -2979,6 +3336,31 @@ static DWORD WINAPI BtConnectWorkerThread(LPVOID p) {
         if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
         if (connected) break;
     }
+
+    // 3. Only fall back to PowerShell if native connection didn't connect within 800ms (e.g. BLE mouse / peripheral)
+    if (!connected && !InterlockedCompareExchange(&g_statusStop, 0, 0)) {
+        bool isLe = (!devCopy.instanceId.empty() && devCopy.instanceId.find(L"BTHLE") != std::wstring::npos);
+        RunPowerShell(BtConnectScript(devCopy.name, isLe), 4000);
+
+        for (int k = 0; k < 12 && !InterlockedCompareExchange(&g_statusStop, 0, 0); ++k) {
+            Sleep(150);
+            if (InterlockedCompareExchange(&g_statusStop, 0, 0)) break;
+            RefreshBluetoothDevicesNative();
+            if (g_stateCsInit) EnterCriticalSection(&g_stateCs);
+            for (auto& d : g_btDevs) {
+                bool match = (devCopy.address != 0 && d.address == devCopy.address) ||
+                             (!devCopy.instanceId.empty() && d.instanceId == devCopy.instanceId) ||
+                             (d.name == devCopy.name);
+                if (match && d.connected) {
+                    connected = true;
+                    break;
+                }
+            }
+            if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
+            if (connected) break;
+        }
+    }
+
     ClearConnectingBtNameIf(devCopy.name);
     if (!InterlockedCompareExchange(&g_statusStop, 0, 0) && g_hQsWnd) {
         PostMessageW(g_hQsWnd, WM_QS_BT_DONE, 0, 0);
@@ -2995,8 +3377,8 @@ static DWORD WINAPI BtDisconnectWorkerThread(LPVOID p) {
         DisconnectBluetoothDeviceNative(devCopy);
     }
 
-    for (int k = 0; k < 10 && !InterlockedCompareExchange(&g_statusStop, 0, 0); ++k) {
-        Sleep(350);
+    for (int k = 0; k < 15 && !InterlockedCompareExchange(&g_statusStop, 0, 0); ++k) {
+        Sleep(100);
         if (InterlockedCompareExchange(&g_statusStop, 0, 0)) break;
         RefreshBluetoothDevicesNative();
         bool stillConnected = false;
@@ -3192,12 +3574,91 @@ static void FilterIncomingNotifications(std::vector<NotifItem>& batch) {
     }
 }
 
+static const GUID CLSID_QuietHoursSettings = 
+    { 0xF53321FA, 0x34F8, 0x4B7F, { 0xB9, 0xA3, 0x36, 0x18, 0x77, 0xCB, 0x94, 0xCF } };
+
+static const GUID IID_IQuietHoursSettings = 
+    { 0x6BFF4732, 0x81EC, 0x4FFB, { 0xAE, 0x67, 0xB6, 0xC1, 0xBC, 0x29, 0x63, 0x1F } };
+
+struct IQuietHoursSettings : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE get_UserSelectedProfile(LPWSTR* profileId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_UserSelectedProfile(LPCWSTR profileId) = 0;
+};
+
+typedef struct _WNF_STATE_NAME {
+    ULONG Data[2];
+} WNF_STATE_NAME;
+
+typedef NTSTATUS (NTAPI *pfnNtQueryWnfStateData)(
+    const WNF_STATE_NAME* StateName,
+    const GUID* TypeId,
+    const VOID* ExplicitScope,
+    ULONG* ChangeStamp,
+    PVOID Buffer,
+    ULONG* BufferSize
+);
+
+typedef NTSTATUS (NTAPI *pfnNtUpdateWnfStateData)(
+    const WNF_STATE_NAME* StateName,
+    const VOID* Buffer,
+    ULONG Length,
+    const GUID* TypeId,
+    const VOID* ExplicitScope,
+    ULONG MatchingChangeStamp,
+    ULONG CheckStamp
+);
+
 static void PollDndState() {
-    DWORD val = 1, sz = sizeof(val);
-    LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
-        L"NOC_GLOBAL_SETTING_TOASTS_ENABLED", RRF_RT_REG_DWORD, NULL, &val, &sz);
-    bool dnd = (st == ERROR_SUCCESS && val == 0);
+    bool dnd = false;
+    bool queried = false;
+
+    // 1. Fast, lock-free query via Windows Notification Facility (WNF)
+    static pfnNtQueryWnfStateData s_pfnQueryWnf = NULL;
+    static bool s_wnfResolved = false;
+    if (!s_wnfResolved) {
+        HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+        if (hNt) s_pfnQueryWnf = (pfnNtQueryWnfStateData)GetProcAddress(hNt, "NtQueryWnfStateData");
+        s_wnfResolved = true;
+    }
+    if (s_pfnQueryWnf) {
+        WNF_STATE_NAME qhState = { 0xA3BF1C75, 0x0D83063E }; // WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED
+        DWORD buf = 0;
+        ULONG sz = sizeof(buf);
+        ULONG stamp = 0;
+        NTSTATUS st = s_pfnQueryWnf(&qhState, NULL, NULL, &stamp, &buf, &sz);
+        if (st == 0) { // STATUS_SUCCESS
+            // 0 = Off / Unrestricted, 1 = Priority Only, 2 = Alarms Only
+            dnd = (buf != 0);
+            queried = true;
+        }
+    }
+
+    // 2. Fallback to Shell COM interface IQuietHoursSettings
+    if (!queried) {
+        IQuietHoursSettings* qh = NULL;
+        HRESULT hr = CoCreateInstance(CLSID_QuietHoursSettings, NULL,
+                                      CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                                      IID_IQuietHoursSettings, (void**)&qh);
+        if (SUCCEEDED(hr) && qh) {
+            LPWSTR curProf = NULL;
+            if (SUCCEEDED(qh->get_UserSelectedProfile(&curProf)) && curProf) {
+                dnd = (_wcsicmp(curProf, L"Microsoft.QuietHoursProfile.Unrestricted") != 0);
+                CoTaskMemFree(curProf);
+                queried = true;
+            }
+            qh->Release();
+        }
+    }
+
+    // 3. Fallback to registry if COM and WNF both failed
+    if (!queried) {
+        DWORD val = 1, sz = sizeof(val);
+        LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
+            L"NOC_GLOBAL_SETTING_TOASTS_ENABLED", RRF_RT_REG_DWORD, NULL, &val, &sz);
+        dnd = (st == ERROR_SUCCESS && val == 0);
+    }
+
     if (g_stateCsInit) EnterCriticalSection(&g_stateCs);
     g_dndEnabled = dnd;
     if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
@@ -3211,11 +3672,43 @@ static void ToggleDndState() {
     newDnd = g_dndEnabled;
     if (g_stateCsInit) LeaveCriticalSection(&g_stateCs);
 
+    // 1. Update native Windows 10/11 Focus Assist / DND via IQuietHoursSettings
+    IQuietHoursSettings* qh = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_QuietHoursSettings, NULL,
+                                  CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                                  IID_IQuietHoursSettings, (void**)&qh);
+    if (SUCCEEDED(hr) && qh) {
+        LPCWSTR targetProf = newDnd ? L"Microsoft.QuietHoursProfile.AlarmsOnly"
+                                    : L"Microsoft.QuietHoursProfile.Unrestricted";
+        qh->put_UserSelectedProfile(targetProf);
+        qh->Release();
+    }
+
+    // 2. Also publish state to WNF for immediate shell sync
+    static pfnNtUpdateWnfStateData s_pfnUpdateWnf = NULL;
+    static bool s_wnfUpResolved = false;
+    if (!s_wnfUpResolved) {
+        HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+        if (hNt) s_pfnUpdateWnf = (pfnNtUpdateWnfStateData)GetProcAddress(hNt, "NtUpdateWnfStateData");
+        s_wnfUpResolved = true;
+    }
+    if (s_pfnUpdateWnf) {
+        WNF_STATE_NAME qhState = { 0xA3BF1C75, 0x0D83063E };
+        DWORD val = newDnd ? 2 : 0; // 2 = Alarms Only, 0 = Unrestricted
+        s_pfnUpdateWnf(&qhState, &val, sizeof(val), NULL, NULL, 0, 0);
+    }
+
+    // 3. Broadcast setting change notification
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"QuietHours");
+
+    // 4. Update legacy toast key as compatibility fallback
     DWORD toastsEnabled = newDnd ? 0 : 1;
     RegSetKeyValueW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
         L"NOC_GLOBAL_SETTING_TOASTS_ENABLED", REG_DWORD, &toastsEnabled, sizeof(toastsEnabled));
+
     InvalidateAllBars();
+    if (g_calOpen) CalRedraw();
 }
 
 static void DismissNotificationById(UINT32 id) {
@@ -3426,49 +3919,62 @@ while ($true) {
 
     if ($nlAllowed -and ($forceNotifPoll -or (($tick % 2) -eq 0))) {
         $forceNotifPoll=$false
-        $list=Aw ($nl.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)) ([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
-        $sig=''
-        $outLines=@()
-        if ($list -and $list.Count -gt 0) {
-            $now=[DateTimeOffset]::Now
-            $startIdx=[Math]::Max(0, $list.Count - 15)
-            for ($i = $list.Count - 1; $i -ge $startIdx; $i--) {
-                $u=$list[$i]
-                $id=$u.Id
-                $sig+="$id,"
-                $app=''
-                try { $app=CleanStr $u.AppInfo.DisplayInfo.DisplayName } catch {}
-                if (-not $app) { $app='System' }
-                $mins=[int][Math]::Floor(($now - $u.CreationTime).TotalMinutes)
-                $age=if($mins -lt 1){'Just now'}elseif($mins -lt 60){"${mins}m ago"}elseif($mins -lt 1440){"$([int][Math]::Floor($mins/60))h ago"}else{"$([int][Math]::Floor($mins/1440))d ago"}
-                $t1=''; $t2=''
-                try {
-                    $b=$u.Notification.Visual.GetBinding([Windows.UI.Notifications.KnownNotificationBindings]::ToastGeneric)
-                    if ($b) {
-                        $els=$b.GetTextElements()
-                        if ($els.Count -gt 0) { $t1=CleanStr $els[0].Text }
-                        if ($els.Count -gt 1) {
-                            $parts=@()
-                            for ($k=1; $k -lt $els.Count; $k++) {
-                                $pt=CleanStr $els[$k].Text
-                                if ($pt) { $parts+=$pt }
+        $pollSuccess=$false
+        $list=$null
+        try {
+            $list=Aw ($nl.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)) ([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
+            $pollSuccess=($list -ne $null)
+        } catch {
+            $pollSuccess=$false
+        }
+        if ($pollSuccess) {
+            $sig=''
+            $outLines=@()
+            if ($list.Count -gt 0) {
+                $now=[DateTimeOffset]::Now
+                $startIdx=[Math]::Max(0, $list.Count - 15)
+                for ($i = $list.Count - 1; $i -ge $startIdx; $i--) {
+                    try {
+                        $u=$list[$i]
+                        if (-not $u) { continue }
+                        $id=$u.Id
+                        $app=''
+                        try { $app=CleanStr $u.AppInfo.DisplayInfo.DisplayName } catch {}
+                        if (-not $app) { $app='System' }
+                        $mins=0
+                        try { $mins=[int][Math]::Floor(($now - $u.CreationTime).TotalMinutes) } catch {}
+                        $age=if($mins -lt 1){'Just now'}elseif($mins -lt 60){"${mins}m ago"}elseif($mins -lt 1440){"$([int][Math]::Floor($mins/60))h ago"}else{"$([int][Math]::Floor($mins/1440))d ago"}
+                        $t1=''; $t2=''
+                        try {
+                            $b=$u.Notification.Visual.GetBinding([Windows.UI.Notifications.KnownNotificationBindings]::ToastGeneric)
+                            if ($b) {
+                                $els=$b.GetTextElements()
+                                if ($els.Count -gt 0) { $t1=CleanStr $els[0].Text }
+                                if ($els.Count -gt 1) {
+                                    $parts=@()
+                                    for ($k=1; $k -lt $els.Count; $k++) {
+                                        $pt=CleanStr $els[$k].Text
+                                        if ($pt) { $parts+=$pt }
+                                    }
+                                    $t2=($parts -join ' ')
+                                }
                             }
-                            $t2=($parts -join ' ')
+                        } catch {}
+                        if (-not $t1 -and -not $t2) {
+                            $t1 = $app
                         }
-                    }
-                } catch {}
-                if ($t1 -or $t2) {
-                    if (-not $t1) { $t1 = $app }
-                    $outLines+="NOTIF|$id|$app|$age|$t1|$t2"
+                        $sig+="$id,"
+                        $outLines+="NOTIF|$id|$app|$age|$t1|$t2"
+                    } catch {}
                 }
             }
-        }
-        if (($sig -ne $lastNotifSig) -or (($tick % 50) -eq 0 -and $sig -ne '')) {
-            $lastNotifSig=$sig
-            [Console]::Out.WriteLine('NOTIF_BEGIN')
-            foreach ($ol in $outLines) { [Console]::Out.WriteLine($ol) }
-            [Console]::Out.WriteLine('NOTIF_END')
-            [Console]::Out.Flush()
+            if (($sig -ne $lastNotifSig) -or (($tick % 50) -eq 0 -and $sig -ne '')) {
+                $lastNotifSig=$sig
+                [Console]::Out.WriteLine('NOTIF_BEGIN')
+                foreach ($ol in $outLines) { [Console]::Out.WriteLine($ol) }
+                [Console]::Out.WriteLine('NOTIF_END')
+                [Console]::Out.Flush()
+            }
         }
     }
     $tick++
@@ -4764,10 +5270,6 @@ static void PollEnergySaverSetting() {
     }
 }
 
-typedef struct _WNF_STATE_NAME {
-    ULONG Data[2];
-} WNF_STATE_NAME;
-
 typedef NTSTATUS (NTAPI *PFN_RtlPublishWnfStateData)(
     WNF_STATE_NAME StateName,
     const VOID* TypeId,
@@ -5312,7 +5814,7 @@ static void DrawTrayItemIcon(Graphics* g, const TrayItem& item, RectF dstRect) {
         if (entry.key == key && entry.pngLen == item.pngBytes.size() &&
             entry.iconSeq == item.iconSeq && entry.physSz == physSz) {
             if (entry.bmp) {
-                g->DrawImage(entry.bmp, dstRect);
+                DrawCrispBitmap1To1(g, entry.bmp, dstRect.X + dstRect.Width * 0.5f, dstRect.Y + dstRect.Height * 0.5f, s);
             }
             return;
         }
@@ -5370,7 +5872,7 @@ static void DrawTrayItemIcon(Graphics* g, const TrayItem& item, RectF dstRect) {
     }
     g_trayBmpCache.push_back({ key, item.pngBytes.size(), item.iconSeq, physSz, cached });
     if (cached) {
-        g->DrawImage(cached, dstRect);
+        DrawCrispBitmap1To1(g, cached, dstRect.X + dstRect.Width * 0.5f, dstRect.Y + dstRect.Height * 0.5f, s);
     }
 }
 
@@ -5669,27 +6171,16 @@ static const FontFamily* QsTextFont(bool bold) {
     static FontFamily* regularFam = NULL;
     static FontFamily* boldFam = NULL;
     if (!regularFam) {
-        const wchar_t* c[] = { L"Segoe UI Variable Text", L"Segoe UI" };
-        for (const wchar_t* n : c) {
-            FontFamily* f = new FontFamily(n);
-            if (f->IsAvailable()) { regularFam = f; break; }
-            delete f;
-        }
-        if (!regularFam) regularFam = new FontFamily(L"Segoe UI");
+        regularFam = new FontFamily(L"Segoe UI");
     }
     if (!boldFam) {
-        const wchar_t* c[] = {
-            L"Segoe UI Variable Text Semibold",
-            L"Segoe UI Semibold",
-            L"Segoe UI Variable Text",
-            L"Segoe UI"
-        };
-        for (const wchar_t* n : c) {
-            FontFamily* f = new FontFamily(n);
-            if (f->IsAvailable()) { boldFam = f; break; }
+        FontFamily* f = new FontFamily(L"Segoe UI Semibold");
+        if (f->IsAvailable()) {
+            boldFam = f;
+        } else {
             delete f;
+            boldFam = regularFam;
         }
-        if (!boldFam) boldFam = regularFam;
     }
     return bold ? boldFam : regularFam;
 }
@@ -5714,7 +6205,8 @@ static Font* QsGetCachedTextFont(REAL px, bool bold) {
         if (cf.px10 == pxKey && cf.bold == bold) return cf.font;
     }
     const FontFamily* ff = QsTextFont(bold);
-    Font* f = new Font(ff, px, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+    int style = (bold && ff == QsTextFont(false)) ? FontStyleBold : FontStyleRegular;
+    Font* f = new Font(ff, px, style, UnitPixel);
     s_fonts.push_back({ pxKey, bold, f });
     return f;
 }
@@ -5734,14 +6226,17 @@ static Font* QsGetCachedIconFont(REAL px) {
 
 static void QsText(Graphics* g, const wchar_t* s, RectF r, REAL px, bool bold, Color c,
                    StringAlignment al = StringAlignmentNear) {
-    if (!g || !s) return;
+    if (!g || !s || !*s) return;
+    float sc = std::max(0.60f, g_renderScale);
+    if (QueueDWriteText(s, r, px, bold, c, al, sc, true)) {
+        return;
+    }
     Font* f = QsGetCachedTextFont(px, bold);
     StringFormat sf(StringFormat::GenericTypographic());
     sf.SetAlignment(al);
     sf.SetLineAlignment(StringAlignmentCenter);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
     sf.SetFormatFlags(StringFormatFlagsNoWrap);
-    float sc = std::max(0.75f, g_renderScale);
     RectF snapped(floorf(r.X * sc + 0.5f) / sc,
                   floorf(r.Y * sc + 0.5f) / sc,
                   floorf(r.Width * sc + 0.5f) / sc,
@@ -5764,10 +6259,11 @@ static Bitmap* QsGetCachedGlyphBitmap(unsigned short code, REAL px, Color c) {
     struct GlyphOffset { unsigned short code; int physPx10; REAL cx; REAL cy; };
     static std::vector<GlyphOffset> s_offsets;
 
-    float sc = std::max(0.75f, g_renderScale);
+    float sc = std::max(0.60f, g_renderScale);
     REAL physPx = px * sc;
     int physPxKey = (int)(physPx * 10.0f + 0.5f);
-    int bmpSz = std::max(24, (int)ceilf(36.0f * sc));
+    int physPx100 = (int)lroundf(physPx * 100.0f);
+    int bmpSz = std::max(24, (int)ceilf(std::max(36.0f, px + 10.0f) * sc));
     if (bmpSz & 1) ++bmpSz; // keep even pixel size for crisp centering
     ARGB argb = c.GetValue();
     for (const auto& it : g_glyphBmpCache) {
@@ -5776,10 +6272,59 @@ static Bitmap* QsGetCachedGlyphBitmap(unsigned short code, REAL px, Color c) {
         }
     }
 
-    Font* f = QsGetCachedIconFont(physPx);
-    StringFormat sf(StringFormat::GenericTypographic());
-    sf.SetFormatFlags(StringFormatFlagsNoWrap);
     wchar_t s[2] = { (wchar_t)code, 0 };
+    IDWriteTextFormat* dwIconTf = GetDWriteTextFormat(physPx100, false, false, true,
+                                                      DWRITE_TEXT_ALIGNMENT_LEADING, false);
+
+    auto RenderDWriteIconSurface = [&](int surfSz, float drawX, float drawY,
+                                       D2D1_COLOR_F col, std::vector<BYTE>& outBytes) -> bool {
+        if (!dwIconTf || !EnsureDWriteEngine()) return false;
+        HDC memDC = CreateCompatibleDC(NULL);
+        if (!memDC) return false;
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = surfSz;
+        bi.bmiHeader.biHeight = -surfSz;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* dibBits = NULL;
+        HBITMAP hDib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &dibBits, NULL, 0);
+        if (!hDib || !dibBits) {
+            if (hDib) DeleteObject(hDib);
+            DeleteDC(memDC);
+            return false;
+        }
+        HBITMAP hOld = (HBITMAP)SelectObject(memDC, hDib);
+        memset(dibBits, 0, (size_t)surfSz * surfSz * 4);
+
+        RECT rcBind = { 0, 0, surfSz, surfSz };
+        bool ok = false;
+        if (SUCCEEDED(g_d2dDCRT->BindDC(memDC, &rcBind))) {
+            g_d2dDCRT->BeginDraw();
+            g_d2dDCRT->SetTransform(D2D1::Matrix3x2F::Identity());
+            g_d2dDCRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            g_d2dDCRT->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            g_d2dBrush->SetColor(col);
+            g_d2dDCRT->DrawText(s, 1, dwIconTf,
+                                D2D1::RectF(drawX, drawY, drawX + (float)surfSz, drawY + (float)surfSz),
+                                g_d2dBrush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            HRESULT hr = g_d2dDCRT->EndDraw();
+            if (SUCCEEDED(hr)) {
+                GdiFlush();
+                outBytes.resize((size_t)surfSz * surfSz * 4);
+                memcpy(outBytes.data(), dibBits, outBytes.size());
+                ok = true;
+            } else if (hr == D2DERR_RECREATE_TARGET) {
+                if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = NULL; }
+                if (g_d2dDCRT) { g_d2dDCRT->Release(); g_d2dDCRT = NULL; }
+            }
+        }
+        SelectObject(memDC, hOld);
+        DeleteObject(hDib);
+        DeleteDC(memDC);
+        return ok;
+    };
 
     REAL inkCx = physPx * 0.5f, inkCy = physPx * 0.5f;
     bool foundOffset = false;
@@ -5793,22 +6338,12 @@ static Bitmap* QsGetCachedGlyphBitmap(unsigned short code, REAL px, Color c) {
     }
     if (!foundOffset) {
         const int sz = std::max(64, bmpSz * 2);
-        const REAL pad = sz * 0.25f;
-        Bitmap tmp(sz, sz, PixelFormat32bppPARGB);
-        tmp.SetResolution(96.0f, 96.0f);
-        Graphics tg(&tmp);
-        tg.SetSmoothingMode(SmoothingModeAntiAlias);
-        tg.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        tg.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        tg.Clear(Color(0, 0, 0, 0));
-        SolidBrush wb(Color(255, 255, 255, 255));
-        tg.DrawString(s, 1, f, PointF(pad, pad), &sf, &wb);
-        BitmapData bd = {};
-        Rect lr(0, 0, sz, sz);
-        if (tmp.LockBits(&lr, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
+        const float pad = floorf(sz * 0.25f);
+        std::vector<BYTE> probe;
+        if (RenderDWriteIconSurface(sz, pad, pad, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), probe)) {
             int minX = sz, maxX = -1, minY = sz, maxY = -1;
             for (int yy = 0; yy < sz; ++yy) {
-                const BYTE* row = (const BYTE*)bd.Scan0 + yy * bd.Stride;
+                const BYTE* row = probe.data() + yy * sz * 4;
                 for (int xx = 0; xx < sz; ++xx) {
                     if (row[xx * 4 + 3] >= 24) {
                         if (xx < minX) minX = xx;
@@ -5818,27 +6353,77 @@ static Bitmap* QsGetCachedGlyphBitmap(unsigned short code, REAL px, Color c) {
                     }
                 }
             }
-            tmp.UnlockBits(&bd);
             if (maxX >= minX && maxY >= minY) {
                 inkCx = (minX + maxX + 1) * 0.5f - pad;
                 inkCy = (minY + maxY + 1) * 0.5f - pad;
+            }
+        } else {
+            Font* f = QsGetCachedIconFont(physPx);
+            StringFormat sf(StringFormat::GenericTypographic());
+            sf.SetFormatFlags(StringFormatFlagsNoWrap);
+            Bitmap tmp(sz, sz, PixelFormat32bppPARGB);
+            tmp.SetResolution(96.0f, 96.0f);
+            Graphics tg(&tmp);
+            tg.SetSmoothingMode(SmoothingModeAntiAlias);
+            tg.SetTextRenderingHint(TextRenderingHintAntiAlias);
+            tg.Clear(Color(0, 0, 0, 0));
+            SolidBrush wb(Color(255, 255, 255, 255));
+            tg.DrawString(s, 1, f, PointF(pad, pad), &sf, &wb);
+            BitmapData bd = {};
+            Rect lr(0, 0, sz, sz);
+            if (tmp.LockBits(&lr, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
+                int minX = sz, maxX = -1, minY = sz, maxY = -1;
+                for (int yy = 0; yy < sz; ++yy) {
+                    const BYTE* row = (const BYTE*)bd.Scan0 + yy * bd.Stride;
+                    for (int xx = 0; xx < sz; ++xx) {
+                        if (row[xx * 4 + 3] >= 24) {
+                            if (xx < minX) minX = xx;
+                            if (xx > maxX) maxX = xx;
+                            if (yy < minY) minY = yy;
+                            if (yy > maxY) maxY = yy;
+                        }
+                    }
+                }
+                tmp.UnlockBits(&bd);
+                if (maxX >= minX && maxY >= minY) {
+                    inkCx = (minX + maxX + 1) * 0.5f - pad;
+                    inkCy = (minY + maxY + 1) * 0.5f - pad;
+                }
             }
         }
         s_offsets.push_back({ code, physPxKey, inkCx, inkCy });
     }
 
-    const REAL half = bmpSz * 0.5f;
+    const float half = bmpSz * 0.5f;
+    const float drawX = floorf(half - inkCx + 0.5f);
+    const float drawY = floorf(half - inkCy + 0.5f);
+
     Bitmap* bmp = new Bitmap(bmpSz, bmpSz, PixelFormat32bppPARGB);
     bmp->SetResolution(96.0f, 96.0f);
-    {
+
+    std::vector<BYTE> glyphBytes;
+    D2D1_COLOR_F dwCol = D2D1::ColorF(c.GetR() / 255.0f, c.GetG() / 255.0f, c.GetB() / 255.0f, c.GetA() / 255.0f);
+    if (RenderDWriteIconSurface(bmpSz, drawX, drawY, dwCol, glyphBytes)) {
+        BitmapData bd = {};
+        Rect wr(0, 0, bmpSz, bmpSz);
+        if (bmp->LockBits(&wr, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Ok) {
+            for (int yy = 0; yy < bmpSz; ++yy) {
+                memcpy((BYTE*)bd.Scan0 + yy * bd.Stride, glyphBytes.data() + yy * bmpSz * 4, (size_t)bmpSz * 4);
+            }
+            bmp->UnlockBits(&bd);
+        }
+    } else {
+        Font* f = QsGetCachedIconFont(physPx);
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
         Graphics bg(bmp);
         bg.SetSmoothingMode(SmoothingModeAntiAlias);
-        bg.SetPixelOffsetMode(PixelOffsetModeHighQuality);
         bg.SetTextRenderingHint(TextRenderingHintAntiAlias);
         bg.Clear(Color(0, 0, 0, 0));
         SolidBrush b(c);
-        bg.DrawString(s, 1, f, PointF(half - inkCx, half - inkCy), &sf, &b);
+        bg.DrawString(s, 1, f, PointF(drawX, drawY), &sf, &b);
     }
+
     if (g_glyphBmpCache.size() > 192) {
         ClearGlyphBmpCache();
     }
@@ -5850,11 +6435,8 @@ static void QsGlyph(Graphics* g, unsigned short code, RectF r, REAL px, Color c)
     if (!g) return;
     Bitmap* bmp = QsGetCachedGlyphBitmap(code, px, c);
     if (!bmp) return;
-    float sc = std::max(0.75f, g_renderScale);
-    REAL logSz = (REAL)bmp->GetWidth() / sc;
-    REAL dx = floorf((r.X + (r.Width - logSz) * 0.5f) * sc + 0.5f) / sc;
-    REAL dy = floorf((r.Y + (r.Height - logSz) * 0.5f) * sc + 0.5f) / sc;
-    g->DrawImage(bmp, RectF(dx, dy, logSz, logSz));
+    float sc = std::max(0.60f, g_renderScale);
+    DrawCrispBitmap1To1(g, bmp, r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, sc);
 }
 
 static void QsRotatedGlyph(Graphics* g, unsigned short code, RectF r, REAL px, Color c, float angleDeg) {
@@ -6101,7 +6683,7 @@ static void DrawAppSessionIcon(Graphics* g, const AppAudioSession& app, RectF ds
     }
 
     if (foundBmp) {
-        g->DrawImage(foundBmp, dstRect);
+        DrawCrispBitmap1To1(g, foundBmp, dstRect.X + dstRect.Width * 0.5f, dstRect.Y + dstRect.Height * 0.5f, s);
         if (app.muted) {
             SolidBrush dimMask(g_qsLight ? Color(135, 245, 245, 247) : Color(145, 22, 22, 25));
             g->FillEllipse(&dimMask, dstRect.X - 2.0f, dstRect.Y - 2.0f, dstRect.Width + 4.0f, dstRect.Height + 4.0f);
@@ -6164,6 +6746,7 @@ static void QsSubmenu(Graphics* g, REAL x0, REAL cw, REAL& y, int kind) {
         RectF box(x0, y, cw, animBoxH);
         GraphicsState subState = g->Save();
         g->SetClip(box);
+        PushDWriteClip(box, g_renderScale);
         QsFillRound(g, RectF(x0, y, cw, boxH), 20.0f, QsOv(22));
 
         REAL ry = y + pad;
@@ -6194,6 +6777,7 @@ static void QsSubmenu(Graphics* g, REAL x0, REAL cw, REAL& y, int kind) {
         g->DrawLine(&sep, x0 + 16.0f, ry + 2.0f, x0 + cw - 16.0f, ry + 2.0f);
         QsText(g, hoveredLabel.c_str(), RectF(x0 + 16.0f, ry + 4.0f, cw - 32.0f, footerH),
                12.5f, false, QsFg(185), StringAlignmentCenter);
+        PopDWriteClip();
         g->Restore(subState);
         y += animBoxH + QS_GAP;
         return;
@@ -6316,6 +6900,7 @@ static void QsSubmenu(Graphics* g, REAL x0, REAL cw, REAL& y, int kind) {
     GraphicsState subState = g ? g->Save() : 0;
     if (g) {
         g->SetClip(box);
+        PushDWriteClip(box, g_renderScale);
         QsFillRound(g, RectF(x0, y, cw, boxH), 20.0f, QsOv(22));
     }
     REAL ry = y + pad;
@@ -6411,7 +6996,10 @@ static void QsSubmenu(Graphics* g, REAL x0, REAL cw, REAL& y, int kind) {
     }
     ry += 4.0f;
     QsSubRow(g, RectF(x0 + pad, ry, cw - pad * 2.0f, rowH), QS_SUB_SETTINGS, footer, false, 0, 0, false, false);
-    if (g) g->Restore(subState);
+    if (g) {
+        PopDWriteClip();
+        g->Restore(subState);
+    }
     y += animBoxH + QS_GAP;
 }
 
@@ -6682,6 +7270,8 @@ static void QsRedraw() {
     }
 
     memset(g_qsPixels, 0, (size_t)g_qsCapW * physH * 4);
+    g_dwriteQueue.clear();
+    g_dwriteClipStack.clear();
 
     g_renderScale = s;
     {
@@ -6711,6 +7301,7 @@ static void QsRedraw() {
     g_renderScale = 1.0f;
     g_iconBase = 255;
 
+    FlushDWriteTextQueue(g_qsDC, physW, physH);
     GdiFlush();
 
     int ySlide = (int)lroundf((1.0f - g_qsOpenAnim) * 8.0f * s);
@@ -7261,6 +7852,9 @@ LRESULT CALLBACK QsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             CloseQuickSettings();
             return 0;
 
+        case 0x02E0 /*WM_DPICHANGED*/:
+            return 0;
+
         case WM_QS_PSRESULT: {
             std::wstring* s = (std::wstring*)lParam;
             if (s) {
@@ -7708,6 +8302,7 @@ static void CalLayoutAndDraw(Graphics* g) {
 
         GraphicsState clipState = g->Save();
         g->SetClip(listClip);
+        PushDWriteClip(listClip, g_renderScale);
 
         REAL ny = listY - g_calNotifScroll;
         for (size_t i = 0; i < notifs.size() && i < 90; ++i) {
@@ -7758,6 +8353,7 @@ static void CalLayoutAndDraw(Graphics* g) {
             }
             ny += cardH + cardGap;
         }
+        PopDWriteClip();
         g->Restore(clipState);
 
         // Subtle scrollbar thumb if overflowing
@@ -8037,6 +8633,8 @@ static void CalRedraw() {
     }
 
     memset(g_calPixels, 0, (size_t)physW * physH * 4);
+    g_dwriteQueue.clear();
+    g_dwriteClipStack.clear();
 
     g_renderScale = s;
     {
@@ -8065,6 +8663,7 @@ static void CalRedraw() {
     g_renderScale = 1.0f;
     g_iconBase = 255;
 
+    FlushDWriteTextQueue(g_calDC, physW, physH);
     GdiFlush();
 
     int ySlide = (int)lroundf((1.0f - g_calOpenAnim) * 8.0f * s);
@@ -8235,6 +8834,9 @@ static void CalActivate(int id) {
 
 LRESULT CALLBACK CalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case 0x02E0 /*WM_DPICHANGED*/:
+            return 0;
+
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
@@ -9161,6 +9763,7 @@ static void CleanupBarThreadGdiPlusResources() {
     ClearTrayBmpCache();
     ClearGlyphBmpCache();
     ClearAppSessionBmpCache();
+    ShutdownDWriteEngine();
 }
 
 // ---------------------------------------------------------
@@ -9401,13 +10004,16 @@ static void SyncMonitorBars(HINSTANCE hInst, bool forceRedraw = false) {
 static void WarmupCachesAndPopups() {
     if (InterlockedCompareExchange(&g_isShuttingDown, 0, 0) != 0) return;
 
-    // 1. Pre-warm fonts so disk font parsing never happens on first user click
+    // 1. Pre-warm DirectWrite + GDI+ fallback fonts so disk font parsing never happens on first click
+    EnsureDWriteEngine();
     QsTextFont(false);
     QsTextFont(true);
     QsIconFont();
     GetBarFont();
 
-    // 2. Pre-rasterize common vector glyphs into the glyph cache
+    // 2. Pre-rasterize common vector glyphs into the glyph cache at the primary monitor's DPI scale
+    MonitorBar* warmBar = GetPrimaryOrFirstBar();
+    g_renderScale = warmBar ? std::max(0.75f, warmBar->scale) : 1.0f;
     static const unsigned short kWarmGlyphs[] = {
         0xE701, 0xE702, 0xE706, 0xE708, 0xE713, 0xE72E, 0xE749, 0xE767,
         0xE768, 0xE769, 0xE7ED, 0xE7E8, 0xE892, 0xE893, 0xEA8F, 0xE977
@@ -9416,6 +10022,7 @@ static void WarmupCachesAndPopups() {
         QsGetCachedGlyphBitmap(code, 16.0f, Color(255, 255, 255, 255));
         QsGetCachedGlyphBitmap(code, 13.5f, Color(255, 255, 255, 255));
     }
+    g_renderScale = 1.0f;
 
     // 3. Pre-allocate Quick Settings DIB and warm layout without presenting
     if (!g_qsOpen && g_hQsWnd) {
@@ -9475,6 +10082,8 @@ static void WarmupCachesAndPopups() {
             }
             if (g_qsDib && g_qsPixels) {
                 memset(g_qsPixels, 0, (size_t)g_qsCapW * physH * 4);
+                g_dwriteQueue.clear();
+                g_dwriteClipStack.clear();
                 g_renderScale = s;
                 {
                     Bitmap bmp(physW, physH, g_qsCapW * 4, PixelFormat32bppPARGB, (BYTE*)g_qsPixels);
@@ -9490,6 +10099,7 @@ static void WarmupCachesAndPopups() {
                     QsLayout(&g, h2);
                 }
                 g_renderScale = 1.0f;
+                FlushDWriteTextQueue(g_qsDC, physW, physH);
                 GdiFlush();
             }
         }
@@ -9549,6 +10159,8 @@ static void WarmupCachesAndPopups() {
             }
             if (g_calDib && g_calPixels) {
                 memset(g_calPixels, 0, (size_t)physW * physH * 4);
+                g_dwriteQueue.clear();
+                g_dwriteClipStack.clear();
                 g_renderScale = s;
                 {
                     Bitmap bmp(physW, physH, physW * 4, PixelFormat32bppPARGB, (BYTE*)g_calPixels);
@@ -9563,6 +10175,7 @@ static void WarmupCachesAndPopups() {
                     CalLayoutAndDraw(&g);
                 }
                 g_renderScale = 1.0f;
+                FlushDWriteTextQueue(g_calDC, physW, physH);
                 GdiFlush();
             }
         }
@@ -9761,6 +10374,12 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SETTINGCHANGE:
             if (InterlockedCompareExchange(&g_isShuttingDown, 0, 0) != 0) return 0;
+            PollDndState();
+            InvalidateAllBars();
+            if (g_calOpen) {
+                CalStartAnimTimer();
+                CalRedraw();
+            }
             if (hwnd == g_hBarWnd && wParam == SPI_SETWORKAREA && !g_inWorkAreaUpdate) {
                 bool needFix = false;
                 for (const auto& b : g_bars) {
@@ -10284,6 +10903,17 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // Thread & Windhawk Lifecycle
 // ---------------------------------------------------------
 DWORD WINAPI BarThread(LPVOID) {
+    // Ensure Per-Monitor DPI Awareness V2 on this UI thread so Windows DWM never bitmap-stretches
+    // our layered surfaces on fractional-DPI (125%, 150%, 175%, 200%) or multi-monitor setups.
+    {
+        typedef HANDLE (WINAPI *PFN_SetThreadDpiAwarenessContext)(HANDLE);
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        if (hUser32) {
+            auto pSetCtx = (PFN_SetThreadDpiAwarenessContext)GetProcAddress(hUser32, "SetThreadDpiAwarenessContext");
+            if (pSetCtx) pSetCtx((HANDLE)(LONG_PTR)-4 /*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
+        }
+    }
+
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     // Ensure no ghost bars from earlier Windhawk compiles are lingering
